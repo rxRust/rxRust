@@ -61,6 +61,18 @@ pub trait SharedCell<T: Copy + Eq>: Clone + From<T> {
   fn compare_exchange(&self, current: T, new: T) -> Result<T, T>;
 }
 
+/// Acquires a subject's subscribers for one emission (`next`/`error`/
+/// `complete`).
+pub(crate) trait EmissionLock: RcDerefMut {
+  type EmissionGuard<'a>: DerefMut<Target = Self::Target>
+  where
+    Self: 'a;
+
+  /// Returns `None` if the current thread is already emitting through this
+  /// pointer. Emissions from other threads wait for their turn.
+  fn lock_for_emission(&self) -> Option<Self::EmissionGuard<'_>>;
+}
+
 // ==================== Local Types ====================
 
 /// MutRc: Rc-based mutable sharing for Local context
@@ -99,6 +111,15 @@ impl<T> RcDerefMut for MutRc<T> {
   fn rc_deref_mut(&self) -> Self::MutRef<'_> { self.0.borrow_mut() }
 
   fn try_rc_deref_mut(&self) -> Option<Self::MutRef<'_>> { self.0.try_borrow_mut().ok() }
+}
+
+impl<T> EmissionLock for MutRc<T> {
+  type EmissionGuard<'a>
+    = RefMut<'a, T>
+  where
+    Self: 'a;
+
+  fn lock_for_emission(&self) -> Option<Self::EmissionGuard<'_>> { self.try_rc_deref_mut() }
 }
 
 /// CellRc: Rc-based cell sharing for Copy types in Local context
@@ -173,6 +194,55 @@ impl<T> RcDerefMut for MutArc<T> {
   fn rc_deref_mut(&self) -> Self::MutRef<'_> { self.0.lock().unwrap() }
 
   fn try_rc_deref_mut(&self) -> Option<Self::MutRef<'_>> { self.0.try_lock().ok() }
+}
+
+thread_local! {
+  /// Addresses of the mutexes the current thread is emitting through.
+  static EMITTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lock guard that records, until dropped, that this thread is emitting.
+pub(crate) struct MutArcEmissionGuard<'a, T> {
+  guard: MutexGuard<'a, T>,
+  key: usize,
+}
+
+impl<T> Deref for MutArcEmissionGuard<'_, T> {
+  type Target = T;
+
+  fn deref(&self) -> &T { &self.guard }
+}
+
+impl<T> DerefMut for MutArcEmissionGuard<'_, T> {
+  fn deref_mut(&mut self) -> &mut T { &mut self.guard }
+}
+
+impl<T> Drop for MutArcEmissionGuard<'_, T> {
+  fn drop(&mut self) {
+    EMITTING.with_borrow_mut(|emitting| {
+      if let Some(index) = emitting.iter().rposition(|key| *key == self.key) {
+        emitting.remove(index);
+      }
+    });
+  }
+}
+
+impl<T> EmissionLock for MutArc<T> {
+  type EmissionGuard<'a>
+    = MutArcEmissionGuard<'a, T>
+  where
+    Self: 'a;
+
+  fn lock_for_emission(&self) -> Option<Self::EmissionGuard<'_>> {
+    let mutex: &Mutex<T> = &self.0;
+    let key = std::ptr::from_ref(mutex).addr();
+    if EMITTING.with_borrow(|emitting| emitting.contains(&key)) {
+      return None;
+    }
+    let guard = mutex.lock().unwrap();
+    EMITTING.with_borrow_mut(|emitting| emitting.push(key));
+    Some(MutArcEmissionGuard { guard, key })
+  }
 }
 
 /// CellArc: Arc-based atomic cell for Copy types in Shared context
