@@ -204,7 +204,7 @@ thread_local! {
 /// Lock guard that records, until dropped, that this thread is emitting.
 pub(crate) struct MutArcEmissionGuard<'a, T> {
   guard: MutexGuard<'a, T>,
-  key: usize,
+  key: Option<usize>,
 }
 
 impl<T> Deref for MutArcEmissionGuard<'_, T> {
@@ -219,11 +219,14 @@ impl<T> DerefMut for MutArcEmissionGuard<'_, T> {
 
 impl<T> Drop for MutArcEmissionGuard<'_, T> {
   fn drop(&mut self) {
-    EMITTING.with_borrow_mut(|emitting| {
-      if let Some(index) = emitting.iter().rposition(|key| *key == self.key) {
-        emitting.remove(index);
-      }
-    });
+    if let Some(key) = self.key {
+      let _ = EMITTING.try_with(|emitting| {
+        let mut emitting = emitting.borrow_mut();
+        if let Some(index) = emitting.iter().rposition(|entry| *entry == key) {
+          emitting.swap_remove(index);
+        }
+      });
+    }
   }
 }
 
@@ -236,12 +239,22 @@ impl<T> EmissionLock for MutArc<T> {
   fn lock_for_emission(&self) -> Option<Self::EmissionGuard<'_>> {
     let mutex: &Mutex<T> = &self.0;
     let key = std::ptr::from_ref(mutex).addr();
-    if EMITTING.with_borrow(|emitting| emitting.contains(&key)) {
-      return None;
+    match EMITTING.try_with(|emitting| emitting.borrow().contains(&key)) {
+      Ok(true) => None,
+      Ok(false) => {
+        let guard = mutex.lock().unwrap();
+        let tracked = EMITTING
+          .try_with(|emitting| emitting.borrow_mut().push(key))
+          .is_ok();
+        Some(MutArcEmissionGuard { guard, key: tracked.then_some(key) })
+      }
+      // TLS is already being torn down; fall back to non-blocking try_lock
+      // so same-thread re-entrancy still fails instead of deadlocking.
+      Err(_) => mutex
+        .try_lock()
+        .ok()
+        .map(|guard| MutArcEmissionGuard { guard, key: None }),
     }
-    let guard = mutex.lock().unwrap();
-    EMITTING.with_borrow_mut(|emitting| emitting.push(key));
-    Some(MutArcEmissionGuard { guard, key })
   }
 }
 
