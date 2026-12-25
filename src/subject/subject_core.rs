@@ -9,6 +9,7 @@ use crate::{
     BoxedObserver, BoxedObserverMutRef, BoxedObserverMutRefSend, BoxedObserverSend,
     IntoBoxedObserver, Observer,
   },
+  rc::EmissionLock,
   scheduler::{Scheduler, Task, TaskState},
 };
 
@@ -249,6 +250,9 @@ pub type SharedSubjectMutRef<'a, Item, Err> = Shared<InnerSubjectMutRefSend<'a, 
 /// - **Emissions (`next`/`error`/`complete`) are not re-entrant**. Calling
 ///   `next`/`error`/`complete` on the same `Subject` from within a callback of
 ///   that `Subject` will **panic**.
+/// - **`Shared` subjects serialize concurrent emissions**. An emission from
+///   another thread waits for the in-progress one to finish, so a callback must
+///   not block on another thread that emits on the same `Subject`.
 /// - **Subscription mutations are allowed** (`subscribe`/`unsubscribe`) inside
 ///   callbacks. They may be applied after the current emission finishes.
 ///
@@ -417,7 +421,7 @@ macro_rules! impl_observer_for_subject {
       Err: Clone,
     {
       fn next(&mut self, value: Item) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_value(value);
           return;
         }
@@ -428,7 +432,7 @@ macro_rules! impl_observer_for_subject {
       }
 
       fn error(self, err: Err) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_error(err);
           return;
         }
@@ -439,7 +443,7 @@ macro_rules! impl_observer_for_subject {
       }
 
       fn complete(self) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_complete();
           return;
         }
@@ -460,7 +464,7 @@ macro_rules! impl_observer_for_subject {
       Err: Clone,
     {
       fn next(&mut self, value: &mut Item) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_mut_ref(value);
           return;
         }
@@ -472,7 +476,7 @@ macro_rules! impl_observer_for_subject {
       }
 
       fn error(self, err: Err) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_error(err);
           return;
         }
@@ -483,7 +487,7 @@ macro_rules! impl_observer_for_subject {
       }
 
       fn complete(self) {
-        if let Some(mut guard) = self.observers.try_rc_deref_mut() {
+        if let Some(mut guard) = self.observers.lock_for_emission() {
           guard.broadcast_complete();
           return;
         }
@@ -931,6 +935,57 @@ mod tests {
     subject
       .clone()
       .subscribe_with(ReentrantError { subject: subject.clone() });
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+      subject.clone().next(1);
+    }));
+    assert!(result.is_err());
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[rxrust_macro::test]
+  fn test_shared_subject_concurrent_next_waits() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let subject = Shared::subject::<i32, Infallible>();
+    let results = Arc::new(Mutex::new(vec![]));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    subject.clone().subscribe({
+      let results = results.clone();
+      move |v| {
+        if v == 1 {
+          entered_tx.send(()).unwrap();
+          release_rx.recv().unwrap();
+        }
+        results.lock().unwrap().push(v);
+      }
+    });
+
+    let mut first = subject.clone();
+    let first = thread::spawn(move || first.next(1));
+    entered_rx.recv().unwrap();
+    let mut second = subject.clone();
+    let second = thread::spawn(move || second.next(2));
+    thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(*results.lock().unwrap(), vec![1, 2]);
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[rxrust_macro::test]
+  fn test_shared_subject_reentrant_next_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let subject = Shared::subject::<i32, Infallible>();
+    subject.clone().subscribe({
+      let subject = subject.clone();
+      move |_| {
+        subject.clone().next(2);
+      }
+    });
 
     let result = catch_unwind(AssertUnwindSafe(|| {
       subject.clone().next(1);
